@@ -22,7 +22,7 @@ POS = set("beats surges jumps record upgrade profit growth wins order approval b
 NEG = set("falls plunges misses downgrade loss probe fraud raid penalty lawsuit ban resigns weak cuts slump default recall crash warns".split())
 LOCK = threading.Lock(); A = None; INDEX = "^NSEI"; HEALTH = {"ok": 0, "fail": 0}
 CTX = {"mkt": 0.0, "secr": {}, "trend": {}}; DAILY = {}
-ST = {"open": [], "closed": [], "watch": {"intraday": [], "swing": []}, "status": {}}
+ST = {"open": [], "closed": [], "watch": {"intraday": [], "swing": []}, "status": {}, "halt": ""}
 
 def fetch(sym, interval, rng):
     url = "https://query1.finance.yahoo.com/v8/finance/chart/%s?interval=%s&range=%s" % (urllib.parse.quote(sym), interval, rng)
@@ -152,32 +152,60 @@ def walk(bars, s, target, stop):  # 1 win, -1 loss, 0 neither; stop wins ties
             if x[3] <= target: return 1
     return 0
 
+def ema(x, n):
+    k = 2.0 / (n + 1); e = x[0]; out = [e]
+    for v in x[1:]: e = v * k + e * (1 - k); out.append(e)
+    return out
+
+def macd_hist(c):
+    m = [a - b for a, b in zip(ema(c, 12), ema(c, 26))]
+    return [a - b for a, b in zip(m, ema(m, 9))]
+
 def swing_signal(b, s):
+    """Swing setup on completed daily candles. Every rule must pass (mirrored for SELL)."""
     if len(b) < 60: return None
     c = [x[4] for x in b]; v = [x[5] for x in b]; p = c[-1]
-    if s * (p - sma(c, 50)) <= 0 or s * (p - sma(c, 20)) <= 0: return None
+    e20, e50 = ema(c, 20)[-1], ema(c, 50)[-1]
+    if s * (p - e20) <= 0 or s * (e20 - e50) <= 0 or s * (p / e20 - 1) > 0.08: return None   # trend stack, not over-extended
     prior = c[-21:-1]
-    if (s == 1 and p < max(prior)) or (s == -1 and p > min(prior)): return None
+    if (s == 1 and p < max(prior)) or (s == -1 and p > min(prior)): return None              # 20-day breakout
     r = rsi(c) if s == 1 else 100 - rsi(c)
-    if not 52 <= r <= 75: return None
+    if not 55 <= r <= 75: return None                                                         # momentum, not exhausted
+    h = macd_hist(c)
+    if s * h[-1] <= 0 or s * (h[-1] - h[-2]) <= 0: return None                               # MACD confirms and strengthens
     av = sum(v[-21:-1]) / 20
-    if av <= 0 or v[-1] < 1.2 * av: return None
+    if av <= 0 or v[-1] < 1.5 * av: return None                                               # real volume behind the move
+    rng = b[-1][2] - b[-1][3]; pos = (p - b[-1][3]) / rng if rng > 0 else 0.5
+    if (s == 1 and pos < 0.7) or (s == -1 and pos > 0.3): return None                        # strong close
     d = min(max(1.5 * atr(b), 0.01 * p), 0.04 * p)
-    return {"p": p, "dist": d, "rsi": round(r), "vol": round(v[-1] / av, 1)}
+    up = s == 1
+    return {"p": p, "dist": d, "rsi": round(r), "vol": round(v[-1] / av, 1),
+            "checks": ["Close %s EMA20, EMA20 %s EMA50" % (("above", "above") if up else ("below", "below")),
+                       "MACD histogram %s and strengthening" % ("positive" if up else "negative"), "RSI %d" % round(r),
+                       "20-day %s breakout on %.1fx volume" % ("high" if up else "low", v[-1] / av),
+                       "Strong close (%s of the day's range)" % ("top 30%" if up else "bottom 30%")]}
 
 def intra_signal(S, s):
-    if len(S) < 5: return None
+    """Intraday setup on the session's 5-minute candles. Every rule must pass (mirrored for SELL)."""
+    if len(S) < 9: return None
     H = max(x[2] for x in S[:3]); L = min(x[3] for x in S[:3]); p = S[-1][4]
     lvl = H if s == 1 else L
-    if s * (p - lvl) <= 0 or s * (p - lvl) / lvl > 0.006: return None
+    if s * (p - lvl) <= 0 or s * (p - lvl) / lvl > 0.006: return None                         # fresh breakout, not chasing
     tv = sum(x[5] for x in S)
     vw = sum((x[2]+x[3]+x[4]) / 3 * x[5] for x in S) / tv if tv else p
-    if s * (p - vw) <= 0: return None
+    if s * (p - vw) <= 0: return None                                                         # right side of VWAP
+    c = [x[4] for x in S]; e9, e20 = ema(c, 9), ema(c, 20)
+    if s * (e9[-1] - e20[-1]) <= 0 or s * (p - e20[-1]) <= 0 or s * (e20[-1] - e20[-4]) <= 0: return None   # EMA trend
+    r = rsi(c, min(14, len(c) - 1)); r = r if s == 1 else 100 - r
+    if not 55 <= r <= 80: return None
     av = sum(x[5] for x in S[:-1]) / (len(S) - 1)
-    if av > 0 and S[-1][5] < av: return None
-    mid = (H + L) / 2; a = atr(S, min(14, len(S) - 1))
-    d = max(0.003 * p, min(s * (p - mid), 3 * a))
-    return {"entry": p, "dist": d}
+    if av > 0 and S[-1][5] < 1.5 * av: return None                                            # volume surge on the breakout bar
+    a = atr(S, min(14, len(S) - 1)); d = max(0.003 * p, s * (p - lvl) + 0.25 * a)             # stop = failed-breakout level
+    up = s == 1
+    return {"entry": p, "dist": d, "rsi": round(r),
+            "checks": ["Broke the first-15-min range %s" % ("high" if up else "low"), "%s VWAP" % ("Above" if up else "Below"),
+                       "EMA9 %s EMA20, EMA20 %s" % (("above", "rising") if up else ("below", "falling")), "RSI %d" % round(r),
+                       "Breakout volume %.1fx session average" % (S[-1][5] / av if av else 0)]}
 
 def ratios(b, day=None, n=500):
     out = []
@@ -208,13 +236,49 @@ def simulate(R, e, target, stop, s, steps, N, d=0.0, vm=1.0):
 
 def _clip(x): return max(-1.0, min(1.0, x))
 
-def evaluate(kind, y, s, e, dist, tgt, R, steps, bt, lev, why, expires=None):
+def charges(kind, qty, buy, sell, f=None):
+    """Statutory + broker charges for one round trip (rates in config 'fees', Zerodha-style defaults)."""
+    f = f or (A.fees if A is not None else DEFAULTS["fees"])
+    bv, sv = qty * buy, qty * sell; t = bv + sv
+    if kind == "intraday":
+        brok = min(f["brokerage_flat"], f["brokerage_pct"] / 100 * bv) + min(f["brokerage_flat"], f["brokerage_pct"] / 100 * sv)
+        stt = f["stt_intraday_pct"] / 100 * sv; stamp = f["stamp_intraday_pct"] / 100 * bv; dp = 0.0
+    else:
+        brok = 2 * f["delivery_brokerage_flat"]; stt = f["stt_delivery_pct"] / 100 * t; stamp = f["stamp_delivery_pct"] / 100 * bv; dp = f["dp_charge"]
+    exch = f["exchange_pct"] / 100 * t; sebi = f["sebi_pct"] / 100 * t; gst = f["gst_pct"] / 100 * (brok + exch + sebi)
+    d = {"brokerage": brok, "stt": stt, "stamp": stamp, "exchange": exch, "sebi": sebi, "gst": gst, "dp": dp}
+    d["total"] = sum(d.values())
+    return {k: round(v, 2) for k, v in d.items()}
+
+FUNNEL = {"day": ""}
+def _fun(kind, key, y):
+    """Counts (unique stocks, per day) at each stage, so the dashboard can show why nothing was listed."""
+    day = time.strftime("%Y-%m-%d", time.gmtime(time.time() + (A.tz if A is not None else 19800)))
+    if FUNNEL["day"] != day: FUNNEL.clear(); FUNNEL["day"] = day
+    FUNNEL.setdefault(kind, {}).setdefault(key, set()).add(y)
+def funnel_counts(): return {k: {kk: len(vv) for kk, vv in v.items()} for k, v in FUNNEL.items() if k != "day"}
+
+def day_net():
+    today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + A.tz))
+    return sum(x.get("net_rs", x.get("pnl_rs", 0)) or 0 for x in ST["closed"]
+               if x.get("closed") and time.strftime("%Y-%m-%d", time.gmtime(x["closed"] + A.tz)) == today)
+
+def evaluate(kind, y, s, e, dist, tgt, R, steps, bt, lev, why, expires=None, checks=None):
     if len(R) < 30 or dist <= 0: return None
     qty = int(A.capital * lev / e)                                   # shares you can buy with your capital x leverage
     if qty < 1: return None
-    stop = e - s * dist; target = e * (1 + s * tgt); N = 2500
+    stop = e - s * dist; target = e * (1 + s * tgt)
+    tgt2 = (A.stretch_intraday / A.lev_intraday if kind == "intraday" else A.stretch_swing / A.lev_swing) / 100
+    target2 = e * (1 + s * tgt2)
+    cost = lambda px: charges(kind, qty, *((e, px) if s == 1 else (px, e)))["total"]
+    c_t, c_s, c_t2 = cost(target), cost(stop), cost(target2)
+    net_profit = qty * abs(target - e) - c_t; net_loss = qty * dist + c_s      # after all charges
+    if net_profit <= 0 or net_loss <= 0: return None
+    rr = net_profit / net_loss
+    if rr < A.min_rr: _fun(kind, "rr", y); return None                 # must pay at least 1:min_rr after charges
+    N = 2500
     p0, _ = simulate(R, e, target, stop, s, steps, N)            # quick neutral pass: skip hopeless setups before the slow lookups
-    if p0 < 0.4 * A.min_prob / 100: return None
+    if p0 < 0.4 * A.min_prob / 100: _fun(kind, "prob", y); return None
     nsc, head = news(y)
     fund = screener(y) if getattr(A, "screener", False) and y.endswith(".NS") else {}
     fs = fund.get("fscore"); k = SECT.get(y.split(".")[0], "-")
@@ -227,11 +291,11 @@ def evaluate(kind, y, s, e, dist, tgt, R, steps, bt, lev, why, expires=None):
     ps = sum(w * p for _, p, _, w in scen); pst = sum(w * q for _, _, q, w in scen)
     w, n = bt
     p = 0.5 * ps + 0.5 * w / n if n >= 8 else ps
-    rr = tgt * e / dist; ev = p * tgt * e - pst * dist
-    tgt2 = (A.stretch_intraday / A.lev_intraday if kind == "intraday" else A.stretch_swing / A.lev_swing) / 100
-    target2 = e * (1 + s * tgt2); p2, _ = simulate(R, e, target2, stop, s, steps, 1500, D, 1.0)   # chance of the bigger (stretch) target
+    ev = p * net_profit - pst * net_loss - max(0.0, 1 - p - pst) * c_t                 # expected rupees per trade, after charges
+    p2, _ = simulate(R, e, target2, stop, s, steps, 1500, D, 1.0)                      # chance of the bigger (stretch) target
     veto = s * nsc <= -2 or (kind == "swing" and fs is not None and s * fs < -0.6)
-    ok = p >= A.min_prob / 100 and rr >= 1.5 and ev > 0 and not veto
+    ok = p >= A.min_prob / 100 and ev > 0 and not veto
+    _fun(kind, "veto" if veto else ("ok" if ok else "prob"), y)
     if fund.get("fsum"): why += " | Results/balance sheet: " + fund["fsum"]
     if fund.get("results_soon"): why += " | WARNING: new quarterly results may land inside this trade window"
     if fund and len(fund.get("cons", [])) >= len(fund.get("pros", [])) + 3 and s == 1: why += " | Screener lists many more cons than pros"
@@ -239,28 +303,52 @@ def evaluate(kind, y, s, e, dist, tgt, R, steps, bt, lev, why, expires=None):
             "side": "BUY" if s == 1 else "SELL", "entry": round(e, 2), "target": round(target, 2), "stop": round(stop, 2),
             "target2": round(target2, 2), "p2": round(p2, 3), "qty": qty, "cap_profit": round(qty * abs(target - e)),
             "cap_profit2": round(qty * abs(target2 - e)), "cap_loss": round(qty * dist),
+            "net_profit": round(net_profit), "net_profit2": round(qty * abs(target2 - e) - c_t2), "net_loss": round(net_loss), "ev_rs": round(ev),
             "rr": round(rr, 2), "prob": round(p, 3), "sim": round(ps, 3), "bt": round(w / n, 3) if n else None, "bt_n": n,
-            "news": nsc, "headline": head, "why": why, "lev": lev, "created": time.time(), "expires": expires,
+            "news": nsc, "headline": head, "why": why, "lev": lev, "created": time.time(), "expires": expires, "checks": checks or [],
             "scen": [[nm, round(pw, 3), wt] for nm, pw, _, wt in scen], "tilt": round(tilt, 2),
-            "ctx": {kk: round(v, 2) for kk, v in use.items()}, "status": "OPEN", "last": round(e, 2), "pnl": 0.0, "pnl_rs": 0, "ok": ok}
+            "ctx": {kk: round(v, 2) for kk, v in use.items()}, "status": "OPEN", "last": round(e, 2), "pnl": 0.0, "pnl_rs": 0, "net_now": 0, "ok": ok}
 
 def ingest(kind, recs):
     recs = sorted([r for r in recs if r], key=lambda r: -r["prob"]); now = time.time(); new = []
+    halted = kind == "intraday" and day_net() <= -A.daily_loss_limit_pct / 100 * A.capital
     with LOCK:
         busy = {x["ysym"] for x in ST["open"]}
         cool = {x["ysym"] for x in ST["closed"] if x["kind"] == kind and now - x["closed"] < (86400 if kind == "intraday" else 3 * 86400)}
         room = A.max_open - sum(1 for x in ST["open"] if x["kind"] == kind)
         for r in recs:
-            if r["ysym"] in busy or r["ysym"] in cool or not r["ok"] or room <= 0: continue
+            if halted or r["ysym"] in busy or r["ysym"] in cool or not r["ok"] or room <= 0: continue
             ST["open"].append(r); busy.add(r["ysym"]); room -= 1; new.append(r)
         ST["watch"][kind] = [r for r in recs if r["ysym"] not in busy][:8]
+    if halted:
+        today = time.strftime("%Y-%m-%d", time.gmtime(now + A.tz))
+        if ST.get("halt") != today:
+            ST["halt"] = today
+            notify("Intraday paused for today", "Today's net loss reached the daily limit (%.0f%% of capital). No new intraday signals until tomorrow." % A.daily_loss_limit_pct, 4, "octagonal_sign")
     for r in new:                                                    # phone alert for every new signal
         buy = r["side"] == "BUY"
         notify("%s %s (%s)" % (r["side"], r["sym"], r["kind"]),
-               "Entry %.2f | Target %.2f (+₹%s) | Stop-loss %.2f (-₹%s) | Qty %d | Chance %d%% | Stretch %.2f (+₹%s)%s" % (
-                   r["entry"], r["target"], _inr(r["cap_profit"]), r["stop"], _inr(r["cap_loss"]), r["qty"], round(r["prob"] * 100),
-                   r["target2"], _inr(r["cap_profit2"]), "" if buy else " | SELL = intraday short only"), 4, "chart_with_upwards_trend" if buy else "chart_with_downwards_trend")
+               "Entry %.2f | Target %.2f (+₹%s net) | Stop-loss %.2f (-₹%s incl. charges) | R:R 1:%.1f | Qty %d | Chance %d%% | Stretch %.2f (+₹%s net)%s" % (
+                   r["entry"], r["target"], _inr(r["net_profit"]), r["stop"], _inr(r["net_loss"]), r["rr"], r["qty"], round(r["prob"] * 100),
+                   r["target2"], _inr(r["net_profit2"]), "" if buy else " | SELL = intraday short only"), 4, "chart_with_upwards_trend" if buy else "chart_with_downwards_trend")
         r["notified"] = True
+
+def _confirm(y, s, stock_ret=None):
+    """Checks outside the stock's own chart: market direction, daily trend, strength versus Nifty. None = rejected."""
+    out = []
+    if A.require_market:
+        if s * CTX["mkt"] < 0: return None
+        if CTX["mkt"]: out.append("Market %s (Nifty vs its 50-day average)" % ("bullish" if s == 1 else "bearish"))
+    d = DAILY.get(y)
+    if not d or not d[0] or len(d[0]) < 60: return None
+    cc = [x[4] for x in d[0]]; e20, e50 = ema(cc, 20)[-1], ema(cc, 50)[-1]
+    if s * (cc[-1] - e20) <= 0 or s * (e20 - e50) <= 0: return None
+    out.append("Daily trend %s (price, EMA20, EMA50 aligned)" % ("up" if s == 1 else "down"))
+    if stock_ret is not None:
+        gap = s * (stock_ret - CTX.get("idx_ret", 0.0))
+        if gap <= 0.002: return None
+        out.append("%s Nifty today by %.1f%%" % ("Stronger than" if s == 1 else "Weaker than", gap * 100))
+    return out
 
 def intra_job(y, tgt, lev, now):
     bars, end, off = fetch(y, "5m", "60d")
@@ -274,6 +362,9 @@ def intra_job(y, tgt, lev, now):
     for s in (1, -1):
         g = intra_signal(S, s)
         if not g: continue
+        _fun("intraday", "setups", y)
+        ext = _confirm(y, s, S[-1][4] / S[0][1] - 1)
+        if ext is None: _fun("intraday", "confirm", y); continue
         w = n = 0
         for k in keys[:-1]:
             D = days[k]
@@ -282,7 +373,7 @@ def intra_job(y, tgt, lev, now):
                 if gg:
                     n += 1; w += walk(D[j:], s, gg["entry"] * (1 + s * tgt), gg["entry"] - s * gg["dist"]) == 1; break
         why = "Opening-range %s, above VWAP, volume pickup" % ("breakout" if s == 1 else "breakdown")
-        out.append(evaluate("intraday", y, s, g["entry"], g["dist"], tgt, R, steps, (w, n), lev, why, end))
+        out.append(evaluate("intraday", y, s, g["entry"], g["dist"], tgt, R, steps, (w, n), lev, why, end, g["checks"] + ext))
     return out
 
 def scan_swing(data, now, pool):
@@ -299,8 +390,15 @@ def scan_swing(data, now, pool):
     ic = comp.get(INDEX)
     CTX["mkt"] = 0.0 if not ic else (1.0 if ic[-1][4] > sma([x[4] for x in ic], 50) else -1.0)
     CTX["secr"] = secr; CTX["trend"] = {y: _clip((c[-1][4] / c[-127][4] - 1) / 0.3) for y, c in comp.items() if len(c) > 127}
-    jobs = [(y, s, g) for y, c in comp.items() if y != INDEX for s in (1, -1)
-            for g in [swing_signal(c, s)] if g and abs(live[y] / g["p"] - 1) < 0.015]
+    jobs = []
+    for y, c in comp.items():
+        if y == INDEX: continue
+        for s in ((1, -1) if A.swing_sell else (1,)):               # delivery shorting is not possible in Indian cash equity
+            g = swing_signal(c, s)
+            if not g or abs(live[y] / g["p"] - 1) >= 0.015: continue
+            _fun("swing", "setups", y)
+            if (A.require_market and s * CTX["mkt"] < 0) or s * (ret[y] - ir) <= 0: _fun("swing", "confirm", y); continue
+            jobs.append((y, s, g))
     def job(j):
         y, s, g = j; c = comp[y]; w = n = 0
         for i in range(60, len(c) - 3):
@@ -310,20 +408,31 @@ def scan_swing(data, now, pool):
         trend = "6m %+.0f%%, at %d%% of 52w range" % ((cc[-1] / cc[-126] - 1) * 100, 100 * (cc[-1] - min(yr)) / max(1e-9, max(yr) - min(yr)))
         why = trend + " | RSI %d, volume %.1fx avg, 20-day %s; sector %s %s; vs index %+.1f%%" % (g["rsi"], g["vol"],
               "high" if s == 1 else "low", k, ("%+.1f%% (20d)" % (secr[k] * 100)) if k in secr else "n/a", (ret[y] - ir) * 100)
-        return evaluate("swing", y, s, live[y], g["dist"], tgt, ratios(c), 3, (w, n), A.lev_swing, why)
+        ext = (["Market %s" % ("bullish" if s == 1 else "bearish")] if CTX["mkt"] else []) + ["%s Nifty over 20 days by %.1f%%" % ("Outperforming" if s == 1 else "Underperforming", abs(ret[y] - ir) * 100)]
+        return evaluate("swing", y, s, live[y], g["dist"], tgt, ratios(c), 3, (w, n), A.lev_swing, why, None, g["checks"] + ext)
     ingest("swing", list(pool.map(job, jobs)))
     return len(comp), ("Bullish (index above 50DMA)" if CTX["mkt"] > 0 else "Bearish (index below 50DMA)")
+
+def _net(sig, s, px):
+    """(gross rupees, charges, net rupees) if the trade were closed at px."""
+    q = sig.get("qty", 0)
+    if not q: return 0.0, {"total": 0.0}, 0.0
+    gross = q * s * (px - sig["entry"])
+    ch = charges(sig["kind"], q, *((sig["entry"], px) if s == 1 else (px, sig["entry"])))
+    return gross, ch, gross - ch["total"]
 
 def _close(sig, status, px, ts, reason, s):
     sig.update(status=status, exit=round(px, 2), closed=ts, reason=reason, month=time.strftime("%Y-%m", time.gmtime(ts + A.tz)))
     sig["pnl"] = round(s * (px / sig["entry"] - 1) * 100 * sig["lev"], 2)
-    sig["pnl_rs"] = round(sig.get("qty", 0) * s * (px - sig["entry"]))
+    gross, ch, net = _net(sig, s, px)
+    sig["pnl_rs"] = round(gross); sig["charges"] = round(ch["total"], 2); sig["net_rs"] = round(net)
+    sig["cdet"] = {k: v for k, v in ch.items() if k != "total"}
     with LOCK:
         ST["open"] = [x for x in ST["open"] if x["id"] != sig["id"]]
         ST["closed"] = ([slim(sig)] + ST["closed"])[:3000]
     hit = status in ("TARGET HIT", "STOP HIT")
-    notify("%s: %s %s₹%s" % (status, sig["sym"], "+" if sig["pnl_rs"] >= 0 else "-", _inr(abs(sig["pnl_rs"]))),
-           "%s %s closed at %.2f (entry %.2f). %s%s" % (sig["side"], sig["sym"], px, sig["entry"], reason,
+    notify("%s: %s %s₹%s (after charges)" % (status, sig["sym"], "+" if net >= 0 else "-", _inr(abs(net))),
+           "%s %s closed at %.2f (entry %.2f). Gross ₹%s, charges ₹%s. %s%s" % (sig["side"], sig["sym"], px, sig["entry"], _inr(gross), _inr(ch["total"]), reason,
                                                        " Exit now if you are still holding." if status != "TARGET HIT" else ""),
            4 if hit else 3, "white_check_mark" if status == "TARGET HIT" else "x")
 
@@ -359,7 +468,8 @@ def update_open(now, pool):
         sig["last"] = round(last, 2)
         if out: _close(sig, out[0], out[1], out[2], out[3], s)
         else:
-            sig["pnl"] = round(s * (last / sig["entry"] - 1) * 100 * sig["lev"], 2); sig["pnl_rs"] = round(sig.get("qty", 0) * s * (last - sig["entry"]))
+            g_, _, n_ = _net(sig, s, last)
+            sig["pnl"] = round(s * (last / sig["entry"] - 1) * 100 * sig["lev"], 2); sig["pnl_rs"] = round(g_); sig["net_now"] = round(n_)
 
 def universe():
     if A.universe:
@@ -375,12 +485,15 @@ def universe():
         print("Nifty 500 list unavailable, using Nifty 50"); return [s + ".NS" for s in NIFTY50]
 
 KEEP = ("id", "kind", "ysym", "sym", "side", "entry", "target", "target2", "stop", "exit", "status", "reason", "pnl", "pnl_rs",
-        "qty", "lev", "prob", "created", "closed", "month")
+        "charges", "net_rs", "cdet", "qty", "lev", "prob", "created", "closed", "month")
 def slim(sig): return {k: sig[k] for k in KEEP if k in sig}
 
-DEFAULTS = dict(market="nse", universe=None, limit=500, interval=300, workers=32, capital=30000.0, target_swing=6.0, stretch_swing=10.0,
-                target_intraday=6.0, stretch_intraday=10.0, lev_swing=1.0, lev_intraday=5.0, min_prob=25.0, max_open=8, topk=120,
-                min_turnover=2e7, invalidate_prob=5.0, tz=19800, once=False, screener=True)
+DEFAULTS = dict(market="nse", universe=None, limit=500, interval=300, workers=32, capital=30000.0, target_swing=12.0, stretch_swing=15.0,
+                target_intraday=12.0, stretch_intraday=15.0, lev_swing=1.0, lev_intraday=5.0, min_prob=35.0, min_rr=3.0, max_open=5, topk=120,
+                min_turnover=2e7, invalidate_prob=5.0, daily_loss_limit_pct=6.0, require_market=True, swing_sell=False,
+                tax_intraday_pct=0.0, tax_swing_pct=20.8, tz=19800, once=False, screener=True,
+                fees=dict(brokerage_flat=20.0, brokerage_pct=0.03, delivery_brokerage_flat=0.0, stt_intraday_pct=0.025, stt_delivery_pct=0.1,
+                          stamp_intraday_pct=0.003, stamp_delivery_pct=0.015, exchange_pct=0.00322, sebi_pct=0.0001, gst_pct=18.0, dp_charge=15.34))
 
 def _inr(x): return "{:,.0f}".format(x)
 
@@ -406,7 +519,9 @@ def read_config():
 
 def apply_config(d):
     for k, v in d.items():
-        if k in DEFAULTS and k not in ("market", "universe") and v is not None:
+        if k == "fees" and isinstance(v, dict):
+            A.fees = {**A.fees, **{kk: float(vv) for kk, vv in v.items() if kk in DEFAULTS["fees"]}}
+        elif k in DEFAULTS and k not in ("market", "universe", "fees") and v is not None:
             try: setattr(A, k, type(DEFAULTS[k])(v))
             except Exception: pass
 
@@ -451,8 +566,11 @@ def loop(syms, until=None):
         t0 = time.time(); now = t0
         try:
             apply_config(read_config())
-            ib, ie, _ = fetch(INDEX, "5m", "5d")
+            ib, ie, ioff = fetch(INDEX, "5m", "5d")
             mkt = bool(ib) and now - ib[-1][0] < 900 and (not ie or now < ie)
+            if ib:
+                dd = [x for x in ib if (x[0] + ioff) // 86400 == (ib[-1][0] + ioff) // 86400]
+                CTX["idx_ret"] = dd[-1][4] / dd[0][1] - 1
             update_open(now, pool)
             ix = []
             for nm, ys in (("NIFTY 50", "^NSEI"), ("BANK NIFTY", "^NSEBANK"), ("SENSEX", "^BSESN"), ("INDIA VIX", "^INDIAVIX")):
@@ -479,8 +597,8 @@ def loop(syms, until=None):
                 ingest("intraday", [r for rs in pool.map(lambda y: intra_job(y, tgt, A.lev_intraday, time.time()), top) for r in rs])
             with LOCK:
                 ST["status"] = {"last_scan": time.time(), "universe": len(syms), "scanned": n, "market_open": mkt, "regime": regime,
-                    "index": INDEX, "fetch_ok": HEALTH["ok"], "fetch_fail": HEALTH["fail"],
-                    "cfg": {k: getattr(A, k) for k in ("capital", "target_intraday", "stretch_intraday", "lev_intraday", "target_swing", "stretch_swing", "lev_swing", "min_prob")}}
+                    "index": INDEX, "fetch_ok": HEALTH["ok"], "fetch_fail": HEALTH["fail"], "funnel": funnel_counts(), "halt": ST.get("halt", ""),
+                    "cfg": {k: getattr(A, k) for k in ("capital", "target_intraday", "stretch_intraday", "lev_intraday", "target_swing", "stretch_swing", "lev_swing", "min_prob", "min_rr")}}
             save()
         except Exception as ex: print("cycle error:", repr(ex))
         print("scan done in %.0fs | open %d | closed %d" % (time.time() - t0, len(ST["open"]), len(ST["closed"])))
