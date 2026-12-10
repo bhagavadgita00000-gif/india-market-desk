@@ -13,7 +13,7 @@
   "daily_loss_limit_pct": 6,
   "require_market": true,
   "swing_sell": false,
-  "tax_intraday_pct": 0,
+  "tax_intraday_pct": 30,
   "tax_swing_pct": 20.8,
   "screener": true,
   "fees": {
